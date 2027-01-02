@@ -7,6 +7,7 @@
 #include "SoapyRPCPacker.hpp"
 #include "SoapyRPCUnpacker.hpp"
 #include <SoapySDR/Logger.hpp>
+#include <algorithm>
 #include <ciso646>
 #include <csignal> //sig_atomic_t
 #include <cassert>
@@ -16,6 +17,11 @@
 
 //timeout for the log polling loop before rechecking status
 #define LOG_POLL_TIMEOUT_US 1500000
+
+//minimum per-attempt timeout and retry count for logger connection setup,
+//since the caller just connected the primary RPC socket
+#define LOG_CONNECT_MIN_TIMEOUT_US 500000
+#define LOG_CONNECT_MAX_ATTEMPTS 3
 
 /***********************************************************************
  * Log acceptor thread implementation
@@ -52,32 +58,59 @@ struct LogAcceptorThreadData
 
 void LogAcceptorThreadData::activate(void)
 {
-    client = SoapyRPCSocket();
-    //specify a timeout on connect because the link may be lost
-    //when the thread attempts to re-establish a connection
-    int ret = client.connect(url, timeoutUs);
-    if (ret != 0)
+    //clean up any previous completed worker thread before re-activating
+    if (thread != nullptr)
     {
-        SoapySDR::logf(SOAPY_SDR_ERROR, "SoapyLogAcceptor::connect(%s) FAIL: %s", url.c_str(), client.lastErrorMsg());
-        done = true;
-        return;
+        thread->join();
+        delete thread;
+        thread = nullptr;
+    }
+    client.close();
+
+    const long connectTimeoutUs = std::max<long>(timeoutUs, LOG_CONNECT_MIN_TIMEOUT_US);
+    std::string connectErr;
+    std::string activateErr;
+
+    //retry connecting and starting log forwarding in case the server
+    //listener or link is briefly delayed after primary socket setup
+    for (int attempt = 0; attempt < LOG_CONNECT_MAX_ATTEMPTS; attempt++)
+    {
+        client.close();
+        int ret = client.connect(url, connectTimeoutUs);
+        if (ret != 0)
+        {
+            connectErr = client.lastErrorMsg();
+            continue;
+        }
+        connectErr.clear();
+
+        try
+        {
+            //startup forwarding
+            SoapyRPCPacker packerStart(client);
+            packerStart & SOAPY_REMOTE_START_LOG_FORWARDING;
+            packerStart();
+            SoapyRPCUnpacker unpackerStart(client, true, connectTimeoutUs);
+            done = false;
+            thread = new std::thread(&LogAcceptorThreadData::handlerLoop, this);
+            return;
+        }
+        catch (const std::exception &ex)
+        {
+            activateErr = ex.what();
+            client.close();
+        }
     }
 
-    try
+    if (not connectErr.empty())
     {
-        //startup forwarding
-        SoapyRPCPacker packerStart(client);
-        packerStart & SOAPY_REMOTE_START_LOG_FORWARDING;
-        packerStart();
-        SoapyRPCUnpacker unpackerStart(client, true, timeoutUs);
-        done = false;
-        thread = new std::thread(&LogAcceptorThreadData::handlerLoop, this);
+        SoapySDR::logf(SOAPY_SDR_ERROR, "SoapyLogAcceptor::connect(%s) FAIL: %s", url.c_str(), connectErr.c_str());
     }
-    catch (const std::exception &ex)
+    else
     {
-        SoapySDR::logf(SOAPY_SDR_ERROR, "SoapyLogAcceptor::activate(%s) FAIL: %s", url.c_str(), ex.what());
-        done = true;
+        SoapySDR::logf(SOAPY_SDR_ERROR, "SoapyLogAcceptor::activate(%s) FAIL: %s", url.c_str(), activateErr.c_str());
     }
+    done = true;
 }
 
 void LogAcceptorThreadData::shutdown(void)
@@ -104,6 +137,7 @@ void LogAcceptorThreadData::shutdown(void)
     done = true;
     thread->join();
     delete thread;
+    thread = nullptr;
     client.close();
 }
 
@@ -148,14 +182,18 @@ static void threadMaintenance(void)
     {
         auto &data = it->second;
 
+        //no subscribers, erase
+        if (data.useCount == 0)
+        {
+            handlers.erase(it++);
+            continue;
+        }
+
         //first time, or error occurred
         if (data.done) data.activate();
 
-        //no subscribers, erase
-        if (data.useCount == 0) handlers.erase(it++);
-
         //next element
-        else ++it;
+        ++it;
     }
 }
 
@@ -164,10 +202,13 @@ static void threadMaintenance(void)
  **********************************************************************/
 SoapyLogAcceptor::SoapyLogAcceptor(const std::string &url, SoapyRPCSocket &sock, const long timeoutUs)
 {
+    const long rpcTimeoutUs = (timeoutUs != 0)
+        ? std::max<long>(timeoutUs, LOG_CONNECT_MIN_TIMEOUT_US)
+        : 30000000;
     SoapyRPCPacker packer(sock);
     packer & SOAPY_REMOTE_GET_SERVER_ID;
     packer();
-    SoapyRPCUnpacker unpacker(sock, true, timeoutUs);
+    SoapyRPCUnpacker unpacker(sock, true, rpcTimeoutUs);
     unpacker & _serverId;
 
     std::lock_guard<std::mutex> lock(logMutex);
